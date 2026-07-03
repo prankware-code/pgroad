@@ -378,7 +378,7 @@ chunk_page_get_max_offsetnumber(Page page)
 }
 
 static OffsetNumber
-chunk_page_add_item(Page page, Item item, Size size, OffsetNumber offsetNumber)
+chunk_page_add_item(Page page, HeapTupleHeader item, Size size, OffsetNumber offsetNumber)
 {
 	PageHeader	phdr = (PageHeader) page;
 	Size		alignedSize;
@@ -569,7 +569,7 @@ chunk_page_compress(RoadInsertStateData * state, Page chunkpage, ChunkHeader cda
 	uint16		upper = ((PageHeader) chunkpage)->pd_upper;
 	int			orig_len,
 				dest_len = 0;
-	int			hole_offset,
+	uint32		hole_offset = 0,
 				hole_len = 0;
 	char		tmp[ROAD_CHUNK_PAGE_SIZE];
 	char	   *source,
@@ -577,7 +577,7 @@ chunk_page_compress(RoadInsertStateData * state, Page chunkpage, ChunkHeader cda
 
 	if (lower >= SizeOfPageHeaderData && upper > lower && upper <= ROAD_CHUNK_PAGE_SIZE)
 	{
-		hole_offset = lower;
+		hole_offset = (uint32) lower;
 		hole_len = upper - lower;
 	}
 
@@ -923,7 +923,7 @@ chunk_page_put_tuple(RoadInsertStateData * state, HeapTuple tuple)
 	}
 
 	/* XXX: use HeapTuple for now */
-	chunk_page_add_item(state->chunk_page, (Item) tuple->t_data, tuple->t_len,
+	chunk_page_add_item(state->chunk_page, tuple->t_data, tuple->t_len,
 						InvalidOffsetNumber);
 }
 
@@ -1172,7 +1172,7 @@ road_scan_getnextslot(TableScanDesc sscan, ScanDirection direction,
 		scan->compression_method = metap->compression_method;
 		UnlockReleaseBuffer(metabuffer);
 
-		ROAD_DEBUG_LOG("SCAN: started from blk %u pos %lld maxchunks %lld",
+		ROAD_DEBUG_LOG("SCAN: started from blk %u pos %ld maxchunks %ld",
 					   scan->curblk, scan->curpos, scan->maxchunk);
 	}
 	else
@@ -1235,7 +1235,7 @@ continue_chunk_page:
 }
 
 static IndexFetchTableData *
-road_index_fetch_begin(Relation rel)
+road_index_fetch_begin(Relation rel, uint32 flags)
 {
 	RoadIndexFetchData *rscan = palloc0(sizeof(RoadIndexFetchData));
 
@@ -1451,8 +1451,9 @@ road_index_delete_tuples(Relation rel,
 }
 
 static void
-road_tuple_insert(Relation relation, TupleTableSlot *slot,
-				  CommandId cid, int options, BulkInsertState bistate)
+road_tuple_insert(Relation rel, TupleTableSlot *slot,
+				   CommandId cid, uint32 options,
+				   BulkInsertStateData *bistate)
 {
 	RoadInsertStateData *state;
 	ItemPointerData tid;
@@ -1460,7 +1461,7 @@ road_tuple_insert(Relation relation, TupleTableSlot *slot,
 	bool		shouldFree;
 	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
 
-	state = road_get_insert_state(relation);
+	state = road_get_insert_state(rel);
 
 	if (!(state->called_in_atsam || state->called_in_ctas))
 		ereport(ERROR,
@@ -1470,7 +1471,7 @@ road_tuple_insert(Relation relation, TupleTableSlot *slot,
 						 "CREATE TABLE ... AS")));
 
 	tuple->t_tableOid = slot->tts_tableOid;
-	slot->tts_tableOid = RelationGetRelid(relation);
+	slot->tts_tableOid = RelationGetRelid(rel);
 
 	/* Get the rownumber (and tid) of this tuple */
 	rownum = state->cur_rownum;
@@ -1501,9 +1502,11 @@ road_tuple_insert(Relation relation, TupleTableSlot *slot,
 }
 
 static void
-road_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
-							  CommandId cid, int options,
-							  BulkInsertState bistate,
+road_tuple_insert_speculative(Relation rel,
+							  TupleTableSlot *slot,
+							  CommandId cid,
+							  uint32 options,
+							  BulkInsertStateData *bistate,
 							  uint32 specToken)
 {
 	FEATURE_NOT_SUPPORTED();
@@ -1517,27 +1520,38 @@ road_tuple_complete_speculative(Relation relation, TupleTableSlot *slot,
 }
 
 static void
-road_multi_insert(Relation relation, TupleTableSlot **slots,
-				  int ntuples, CommandId cid, int options,
-				  BulkInsertState bistate)
+road_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
+				  CommandId cid, uint32 options, BulkInsertStateData *bistate)
 {
 	FEATURE_NOT_SUPPORTED();
 }
 
 static TM_Result
-road_tuple_delete(Relation relation, ItemPointer tid, CommandId cid,
-				  Snapshot snapshot, Snapshot crosscheck, bool wait,
-				  TM_FailureData *tmfd, bool changingPart)
+road_tuple_delete(Relation rel,
+				  ItemPointer tid,
+				  CommandId cid,
+				  uint32 options,
+				  Snapshot snapshot,
+				  Snapshot crosscheck,
+				  bool wait,
+				  TM_FailureData *tmfd)
 {
 	FEATURE_NOT_SUPPORTED();
 }
 
 
 static TM_Result
-road_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot,
-				  CommandId cid, Snapshot snapshot, Snapshot crosscheck,
-				  bool wait, TM_FailureData *tmfd,
-				  LockTupleMode *lockmode, TU_UpdateIndexes *update_indexes)
+road_tuple_update(Relation rel,
+				  ItemPointer otid,
+				  TupleTableSlot *slot,
+				  CommandId cid,
+				  uint32 options,
+				  Snapshot snapshot,
+				  Snapshot crosscheck,
+				  bool wait,
+				  TM_FailureData *tmfd,
+				  LockTupleMode *lockmode,
+				  TU_UpdateIndexes *update_indexes)
 {
 	FEATURE_NOT_SUPPORTED();
 }
@@ -1552,7 +1566,9 @@ road_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot,
 }
 
 static void
-road_vacuum(Relation onerel, VacuumParams *params, BufferAccessStrategy bstrategy)
+road_vacuum(Relation rel,
+			const VacuumParams *params,
+			BufferAccessStrategy bstrategy)
 {
 }
 
@@ -1561,11 +1577,11 @@ road_vacuum(Relation onerel, VacuumParams *params, BufferAccessStrategy bstrateg
  * COPY FROM, ALTER TABLE with table rewrite etc.
  */
 static void
-road_finish_bulk_insert(Relation relation, int options)
+road_finish_bulk_insert(Relation rel, uint32 options)
 {
 	RoadInsertStateData *state;
 
-	state = road_get_insert_state(relation);
+	state = road_get_insert_state(rel);
 
 	if (state->first_rownum - state->cur_rownum == 0)
 		return;
@@ -1650,7 +1666,7 @@ road_relation_set_new_filelocator(Relation rel,
 	memcpy(page + hdr->pd_lower, (char *) &metap, sizeof(RoadMetaPage));
 	hdr->pd_lower += sizeof(RoadMetaPage);
 
-	PageSetChecksumInplace(page, ROAD_META_BLOCKNO);
+	PageSetChecksum(page, ROAD_META_BLOCKNO);
 	smgrwrite(srel, MAIN_FORKNUM, ROAD_META_BLOCKNO, page, true);
 	log_newpage(&srel->smgr_rlocator.locator, MAIN_FORKNUM,
 				ROAD_META_BLOCKNO, page, true);
@@ -1671,9 +1687,12 @@ road_copy_data(Relation rel, const RelFileLocator *newrlocator)
 }
 
 static void
-road_copy_for_cluster(Relation OldTable, Relation NewTable,
-					  Relation OldIndex, bool use_sort,
+road_copy_for_cluster(Relation OldTable,
+					  Relation NewTable,
+					  Relation OldIndex,
+					  bool use_sort,
 					  TransactionId OldestXmin,
+					  Snapshot snapshot,
 					  TransactionId *xid_cutoff,
 					  MultiXactId *multi_cutoff,
 					  double *num_tuples,
@@ -1696,8 +1715,9 @@ road_scan_analyze_next_block(TableScanDesc scan, BlockNumber blockno,
 }
 
 static bool
-road_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin,
-							 double *liverows, double *deadrows,
+road_scan_analyze_next_tuple(TableScanDesc scan,
+							 double *liverows,
+							 double *deadrows,
 							 TupleTableSlot *slot)
 {
 	return false;
@@ -1900,23 +1920,6 @@ road_estimate_rel_size(Relation rel, int32 *attr_widths,
 }
 
 static bool
-road_scan_bitmap_next_block(TableScanDesc scan,
-							BlockNumber *blockno,
-							bool *recheck,
-							uint64 *lossy_pages,
-							uint64 *exact_pages)
-{
-	FEATURE_NOT_SUPPORTED();
-}
-
-static bool
-road_scan_bitmap_next_tuple(TableScanDesc scan,
-							TupleTableSlot *slot)
-{
-	FEATURE_NOT_SUPPORTED();
-}
-
-static bool
 road_scan_sample_next_block(TableScanDesc scan,
 							SampleScanState *scanstate)
 {
@@ -1983,8 +1986,6 @@ static const TableAmRoutine road_methods = {
 
 	.relation_estimate_size = road_estimate_rel_size,
 
-	.scan_bitmap_next_block = road_scan_bitmap_next_block,
-	.scan_bitmap_next_tuple = road_scan_bitmap_next_tuple,
 	.scan_sample_next_block = road_scan_sample_next_block,
 	.scan_sample_next_tuple = road_scan_sample_next_tuple
 };
